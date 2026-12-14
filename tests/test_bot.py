@@ -141,6 +141,26 @@ def test_legacy_album_metadata_is_resolved_for_artist_chart():
     assert "Добавлено треков</span><strong>2" in html
 
 
+def test_report_includes_detailed_metrics_from_reference():
+    records = [
+        {"time_utc": "2026-12-14T18:01:00+00:00", "user_id": 1, "name": "Анна", "url": "https://music.yandex.ru/track/11", "result": "добавлено: 1, уже было: 0, ошибок: 0", "added": 1, "skipped": 0, "failed": 0, "tracks": [{"id": "11", "title": "Первая", "artists": ["Группа"], "status": "added"}]},
+        {"time_utc": "2026-12-14T18:06:00+00:00", "user_id": 2, "name": "Борис", "url": "https://music.yandex.ru/track/11", "result": "добавлено: 0, уже было: 1, ошибок: 0", "added": 0, "skipped": 1, "failed": 0, "tracks": [{"id": "11", "title": "Первая", "artists": ["Группа"], "status": "skipped"}]},
+        {"time_utc": "2026-12-14T18:07:00+00:00", "user_id": 1, "name": "Анна", "url": "https://music.yandex.ru/album/3", "result": "добавлено: 2, уже было: 0, ошибок: 0", "added": 2, "skipped": 0, "failed": 0, "tracks": [{"id": "12", "title": "Вторая", "artists": ["Группа"], "status": "added"}, {"id": "13", "title": "Третья", "artists": ["Дуэт"], "status": "added"}]},
+        {"time_utc": "2026-12-14T18:08:00+00:00", "user_id": 2, "name": "Борис", "url": "https://example.com", "result": "неподдерживаемая ссылка", "added": 0, "skipped": 0, "failed": 1, "tracks": []},
+    ]
+    html = build_report_html("\n".join(map(json.dumps, records)).encode()).decode("utf-8")
+
+    assert "Разных треков прислали</span><strong>3" in html
+    assert "Исполнителей упомянули</span><strong>2" in html
+    assert 'data-label="Участник">Анна' in html
+    assert 'data-label="Чаще присылал">Группа' in html
+    assert 'data-label="Людей">2' in html
+    assert "21:00" in html and "21:05" in html
+    assert "Неподдерживаемых ссылок: 1" in html
+    assert "Посмотреть все треки (3)" in html
+    assert 'href="https://music.yandex.ru/track/11"' in html
+
+
 def test_run_loads_dotenv_before_music_client(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(
         'TELEGRAM_BOT_TOKEN=telegram-test\nYANDEX_MUSIC_TOKEN=music-test\n',
