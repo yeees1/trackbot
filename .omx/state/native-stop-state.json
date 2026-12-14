@@ -1,0 +1,14 @@
+{
+  "sessions": {
+    "01a27536-7d0d-77f0-bff1-ec57d6291f38": {
+      "ordinary_no_progress_guard": {
+        "fingerprint": "ordinary|ниже — вариант для **ubuntu vps с systemd**. замените `server` на ip сервера, а `ubuntu` на вашего ssh-пользователя. ### 1. подготовьте сервер ```sh ssh ubuntu@server sudo apt update sudo apt install -y python3 python3-venv pipx rsync pipx install poetry mkdir -p ~/ngbot exit ``` poetry рекомендует установку через `pipx`; проекту нужен python 3.11 или новее. [документация poetry](https://python-poetry.org/docs/). ### 2. передайте проект на mac, из каталога `ngbot`: ```sh rsync -av \\ --exclude='.venv' --exclude='.env' --exclude='data' \\ --exclude='.idea' --exclude='.omx' --exclude='__pycache__' \\ ./ ubuntu@server:/home/ubuntu/ngbot/ ``` ### 3. установите зависимости и настройте токены на сервере: ```sh ssh ubuntu@server cd ~/ngbot ~/.local/bin/poetry config virtualenvs.in-project true --local ~/.local/bin/poetry lock ~/.local/bin/poetry install --only main cp .env.example .env nano .env chmod 600 .env mkdir -p data ``` в `.env` заполните `telegram_bot_token` и `yandex_music_token`. если бот предназначен только для вас, также укажите свой telegram id в `allowed_user_ids`. пустое значение разрешает отправлять ссылки всем. ### 4. проверьте запуск ```sh .venv/bin/python bot.py ``` отправьте боту ссылку. если он ответил, остановите проверочный запуск `ctrl+c`: для одного токена telegram должен работать только **один** процесс polling. [документация aiogram](https://docs.aiogram.dev/en/latest/dispatcher/long_polling.html). ### 5. включите автозапуск создайте сервис: ```sh sudo nano /etc/systemd/system/ngbot.service ``` содержимое для пользователя `ubuntu`: ```ini [unit] description=yandex music telegram bot wants=network-online.target after=network-online.target [service] type=simple user=ubuntu workingdirectory=/home/ubuntu/ngbot execstart=/home/ubuntu/ngbot/.venv/bin/python /home/ubuntu/ngbot/bot.py environment=pythonunbuffered=1 restart=on-failure restartsec=5 [install] wantedby=multi-user.target ``` запустите и проверьте: ```sh sudo systemctl daemon-reload sudo systemctl enable --now ngbot sudo systemctl status ngbot journalctl -u ngbot -f ``` при обновлении кода остановите сервис, повторите `rsync` и `poetry install --only main`, затем выполните `sudo systemctl start ngbot`. каталог `data/` не удаляйте: там хранится журнал отправок.",
+        "first_seen_at": "2026-12-14T18:07:29.536Z",
+        "last_seen_at": "2026-12-14T18:07:29.536Z",
+        "repeat_count": 1,
+        "last_turn_id": "01a275bb-9867-75e1-ae29-f16c511f2b25",
+        "last_thread_id": null
+      }
+    }
+  }
+}
