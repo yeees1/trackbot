@@ -8,11 +8,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import BufferedInputFile, Message
 from aiogram.utils.formatting import Bold, Code, Text, TextLink
 from dotenv import load_dotenv
 from yandex_music import Client
+
+from report import build_report_html
 
 
 URL_RE = re.compile(r"https?://[^\s<>]+")
@@ -75,12 +77,8 @@ class PlaylistService:
                 raise RuntimeError("Не удалось создать плейлист")
             self.kind = playlist.kind
 
-    def add(self, item: tuple[str, str, str | None]) -> tuple[int, int, int]:
+    def get_tracks(self, item: tuple[str, str, str | None]) -> tuple[list, str]:
         kind, music_id, album_hint = item
-        playlist = self.client.users_playlists(self.kind)
-        if playlist is None:
-            raise RuntimeError("Плейлист больше не доступен")
-        existing = {str(track.id) for track in (playlist.tracks or [])}
         if kind == "album":
             album = self.client.albums_with_tracks(music_id)
             if album is None:
@@ -96,12 +94,36 @@ class PlaylistService:
             album_id = album_hint or (str(tracks[0].albums[0].id) if tracks[0].albums else None)
             if album_id is None:
                 raise ValueError("У трека нет альбома для добавления в плейлист")
+        return tracks, album_id
+
+    @staticmethod
+    def track_detail(track) -> dict:
+        track_id = str(track.id)
+        return {
+            "id": track_id,
+            "title": track.title or f"Трек #{track_id}",
+            "artists": [artist.name for artist in (track.artists or []) if artist.name],
+        }
+
+    def describe(self, item: tuple[str, str, str | None]) -> list[dict]:
+        tracks, _ = self.get_tracks(item)
+        return [self.track_detail(track) for track in tracks]
+
+    def add(self, item: tuple[str, str, str | None]) -> tuple[int, int, int, list[dict]]:
+        playlist = self.client.users_playlists(self.kind)
+        if playlist is None:
+            raise RuntimeError("Плейлист больше не доступен")
+        existing = {str(track.id) for track in (playlist.tracks or [])}
+        tracks, album_id = self.get_tracks(item)
 
         added = skipped = failed = 0
+        details = []
         for track in tracks:
             track_id = str(track.id)
+            detail = self.track_detail(track)
             if track_id in existing:
                 skipped += 1
+                details.append({**detail, "status": "skipped"})
                 continue
             try:
                 updated = self.client.users_playlists_insert_track(
@@ -113,18 +135,23 @@ class PlaylistService:
                 playlist = updated
                 existing.add(track_id)
                 added += 1
+                details.append({**detail, "status": "added"})
             except Exception:
                 failed += 1
+                details.append({**detail, "status": "failed"})
                 logger.exception("Не удалось добавить трек %s", track_id)
                 # После ошибки перечитываем ревизию и состав плейлиста.
                 playlist = self.client.users_playlists(self.kind)
                 if playlist is None:
                     raise RuntimeError("Плейлист больше не доступен")
                 existing = {str(item.id) for item in (playlist.tracks or [])}
-        return added, skipped, failed
+        return added, skipped, failed, details
 
 
-def log_submission(path: Path, message: Message, url: str, result: str) -> None:
+def log_submission(
+    path: Path, message: Message, url: str, result: str,
+    counts: tuple[int, int, int], tracks: list[dict],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "time_utc": datetime.now(timezone.utc).isoformat(),
@@ -134,9 +161,34 @@ def log_submission(path: Path, message: Message, url: str, result: str) -> None:
         "name": message.from_user.full_name if message.from_user else None,
         "url": url,
         "result": result,
+        "added": counts[0],
+        "skipped": counts[1],
+        "failed": counts[2],
+        "tracks": tracks,
     }
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def resolve_legacy(raw: bytes, service: PlaylistService, cache: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    for line in raw.splitlines():
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or isinstance(record.get("tracks"), list):
+            continue
+        url = str(record.get("url", ""))
+        if url in cache:
+            continue
+        item = parse_music_url(url)
+        if item is None:
+            continue
+        try:
+            cache[url] = service.describe(item)
+        except Exception:
+            logger.exception("Не удалось получить метаданные старой ссылки %s", url)
+    return cache
 
 
 async def run() -> None:
@@ -146,12 +198,14 @@ async def run() -> None:
     if not telegram_token or not music_token:
         raise RuntimeError("Заполните TELEGRAM_BOT_TOKEN и YANDEX_MUSIC_TOKEN в файле .env")
     allowed = {int(value) for value in os.getenv("ALLOWED_USER_IDS", "").split(",") if value.strip()}
+    log_admins = {int(value) for value in os.getenv("LOGS_ADMIN_IDS", "").split(",") if value.strip()}
     log_path = Path(os.getenv("LOG_PATH", "data/submissions.jsonl"))
     service = await asyncio.to_thread(
         PlaylistService, music_token, os.getenv("YANDEX_PLAYLIST_KIND") or None,
         os.getenv("YANDEX_PLAYLIST_NAME", "Из Telegram"),
     )
     lock = asyncio.Lock()
+    legacy_cache: dict[str, list[dict]] = {}
     dp = Dispatcher()
 
     @dp.message(CommandStart())
@@ -162,6 +216,35 @@ async def run() -> None:
             "Повторные треки пропущу.\n\nНапример: ",
             Code("https://music.yandex.ru/album/123/track/456"),
         ).as_kwargs())
+
+    @dp.message(Command("logs"))
+    async def logs(message: Message) -> None:
+        if message.from_user is None or message.from_user.id not in log_admins:
+            user_id = str(message.from_user.id) if message.from_user else "неизвестен"
+            await message.answer(**Text(
+                Bold("Нет доступа к журналу"),
+                "\nУкажите свой Telegram ID в LOGS_ADMIN_IDS: ", Code(user_id),
+            ).as_kwargs())
+            return
+        if message.chat.type != "private":
+            await message.answer("Запросите /logs в личном чате с ботом.")
+            return
+        try:
+            raw = await asyncio.to_thread(log_path.read_bytes) if log_path.exists() else b""
+            if not raw:
+                await message.answer("Журнал пока пуст: сначала отправьте боту ссылку.")
+                return
+            async with lock:
+                legacy_tracks = await asyncio.to_thread(resolve_legacy, raw, service, legacy_cache)
+            report = await asyncio.to_thread(build_report_html, raw, legacy_tracks)
+            if len(raw) > 50 * 1024 * 1024 or len(report) > 50 * 1024 * 1024:
+                await message.answer("Файл превышает лимит Telegram для отправки документов (50 МБ).")
+                return
+            await message.answer_document(BufferedInputFile(raw, filename="submissions.jsonl"), caption="Исходный журнал")
+            await message.answer_document(BufferedInputFile(report, filename="music_report.html"), caption="Статистика по ссылкам, трекам и исполнителям")
+        except Exception:
+            logger.exception("Не удалось собрать отчёт")
+            await message.answer("Не удалось собрать отчёт. Подробности в логах сервера.")
 
     @dp.message(F.text)
     async def receive(message: Message) -> None:
@@ -179,6 +262,7 @@ async def run() -> None:
             return
         results = []
         for url in urls:
+            tracks = []
             item = parse_music_url(url)
             if item is None:
                 result = "неподдерживаемая ссылка"
@@ -187,14 +271,14 @@ async def run() -> None:
             else:
                 try:
                     async with lock:
-                        added, skipped, failed = await asyncio.to_thread(service.add, item)
+                        added, skipped, failed, tracks = await asyncio.to_thread(service.add, item)
                     result = f"добавлено: {added}, уже было: {skipped}, ошибок: {failed}"
                 except Exception:
                     logger.exception("Не удалось обработать ссылку %s", url)
                     result = "ошибка обработки"
                     added = skipped = 0
                     failed = 1
-            log_submission(log_path, message, url, result)
+            log_submission(log_path, message, url, result, (added, skipped, failed), tracks)
             label = f"{'Альбом' if item[0] == 'album' else 'Трек'} #{item[1]}" if item else ""
             results.append((url, label, result, added, skipped, failed))
         for reply in format_replies(results):

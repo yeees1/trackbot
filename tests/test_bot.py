@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -6,7 +7,8 @@ from unittest.mock import patch
 import pytest
 import bot
 
-from bot import PlaylistService, find_urls, format_replies, parse_music_url
+from bot import PlaylistService, find_urls, format_replies, log_submission, parse_music_url, resolve_legacy
+from report import build_report_html
 
 
 def test_music_urls():
@@ -54,12 +56,19 @@ class FakeClient:
 
     def albums_with_tracks(self, album_id):
         return SimpleNamespace(volumes=[
-            [SimpleNamespace(id="1"), SimpleNamespace(id="2")],
-            [SimpleNamespace(id="2"), SimpleNamespace(id="3")],
+            [self.track("1"), self.track("2")],
+            [self.track("2"), self.track("3")],
         ])
 
     def tracks(self, track_id):
-        return [SimpleNamespace(id=track_id, albums=[SimpleNamespace(id="12")])]
+        return [self.track(track_id)]
+
+    def track(self, track_id):
+        return SimpleNamespace(
+            id=track_id, title=f"Песня {track_id}",
+            artists=[SimpleNamespace(name="Исполнитель")],
+            albums=[SimpleNamespace(id="12")],
+        )
 
     def users_playlists_insert_track(self, kind, track_id, album_id, at, revision):
         assert revision == self.revision
@@ -75,9 +84,11 @@ def test_album_skips_existing_and_repeated_tracks():
     service.client = FakeClient()
     service.kind = 42
 
-    assert service.add(("album", "12", None)) == (2, 2, 0)
+    added, skipped, failed, details = service.add(("album", "12", None))
+    assert (added, skipped, failed) == (2, 2, 0)
+    assert [row["status"] for row in details] == ["skipped", "added", "skipped", "added"]
     assert service.client.calls == [("2", "12"), ("3", "12")]
-    assert service.add(("album", "12", None)) == (0, 4, 0)
+    assert service.add(("album", "12", None))[:3] == (0, 4, 0)
 
 
 def test_track_uses_album_from_metadata():
@@ -85,8 +96,49 @@ def test_track_uses_album_from_metadata():
     service.client = FakeClient()
     service.kind = 42
 
-    assert service.add(("track", "4", None)) == (1, 0, 0)
+    assert service.add(("track", "4", None))[:3] == (1, 0, 0)
     assert service.client.calls == [("4", "12")]
+
+
+def test_log_and_html_report(tmp_path):
+    path = tmp_path / "submissions.jsonl"
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=10),
+        from_user=SimpleNamespace(id=7, username="anna", full_name="<Анна>"),
+    )
+    tracks = [{"id": "4", "title": "Песня <script>", "artists": ["Группа & Co"], "status": "added"}]
+    log_submission(path, message, "https://music.yandex.ru/track/4", "добавлено: 1, уже было: 0, ошибок: 0", (1, 0, 0), tracks)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert record["tracks"] == tracks
+    html = build_report_html(path.read_bytes()).decode("utf-8")
+    assert "Группа &amp; Co" in html
+    assert "Песня &lt;script&gt;" in html
+    assert "<script>" not in html
+    assert "@anna" in html
+    assert "Добавлено треков</span><strong>1" in html
+
+
+def test_report_keeps_legacy_counts_and_track_id():
+    old = {"user_id": 9, "url": "https://music.yandex.ru/track/77", "result": "добавлено: 2, уже было: 1, ошибок: 0"}
+    html = build_report_html((json.dumps(old) + "\n").encode()).decode("utf-8")
+    assert "Добавлено треков</span><strong>2" in html
+    assert "Трек #77" in html
+    assert "старых записей" in html
+
+
+def test_legacy_album_metadata_is_resolved_for_artist_chart():
+    service = PlaylistService.__new__(PlaylistService)
+    service.client = FakeClient()
+    service.kind = 42
+    old = {"url": "https://music.yandex.ru/album/12", "result": "добавлено: 2, уже было: 2, ошибок: 0"}
+    raw = (json.dumps(old) + "\n").encode()
+
+    metadata = resolve_legacy(raw, service, {})
+    html = build_report_html(raw, metadata).decode("utf-8")
+    assert len(metadata[old["url"]]) == 4
+    assert "Исполнитель" in html
+    assert "Песня 2 — Исполнитель" in html
+    assert "Добавлено треков</span><strong>2" in html
 
 
 def test_run_loads_dotenv_before_music_client(tmp_path, monkeypatch):
